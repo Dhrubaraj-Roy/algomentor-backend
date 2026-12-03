@@ -220,11 +220,26 @@ const submissionRateLimiter = createRateLimiter({
     "Too many code submissions in a short period. Please wait a moment before submitting again.",
 });
 
+/**
+ * OTP Verification Rate Limiter
+ * Limits verification attempts to 15 per 15 minutes per email (fallback IP) to block brute-forcing.
+ */
+const otpVerifyRateLimiter = createRateLimiter({
+  prefix: "rl:otp-verify:",
+  windowMs: 15 * 60 * 1000,
+  max: 15,
+  skipSuccessfulRequests: true,
+  keyGenerator: accountEmailKeyGenerator,
+  message:
+    "Too many OTP verification attempts for this email. Please wait 15 minutes or request a new code.",
+});
+
 module.exports = {
   chatRateLimiter,
   authRateLimiter,
   loginIpRateLimiter,
   loginAccountRateLimiter,
   submissionRateLimiter,
+  otpVerifyRateLimiter,
   RedisRateLimitStore,
 };
