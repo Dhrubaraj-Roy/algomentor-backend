@@ -166,7 +166,7 @@ I am documenting my progress with dates as I build each part of the system step 
      - Injects active problem context (`problemTitle`, `problemDescription`).
      - Injects student's live editor code (`currentCode`, `language`).
      - Personalizes prompts by addressing students by their registered name (`user.firstName`).
-     - Enforces the **Rude DSA Teacher** persona: sarcastic, demanding, and blunt, roasting suboptimal $O(N^2)$ approaches and trivial questions while delivering 100% accurate Big-O analysis and algorithmic guidance.
+     - Enforces the **Polite & Encouraging DSA Mentor** persona: patient, warm, and supportive while delivering 100% accurate Big-O analysis, edge-case reviews, and guided algorithmic pattern hints.
   5. Maintained conversational history tracking (last 6 exchanges) for context retention across turns.
 
 ### Milestone 14: Solution Video Uploading System with Cloudinary & Dynamic Thumbnails
@@ -386,7 +386,7 @@ AI-powered tutoring service delivering algorithmic critiques, problem hints, and
   - Student profile (`user.firstName`).
   - Active problem title and description.
   - Student's current Monaco Editor code and programming language.
-  - Strict pedagogical rules enforcing the Rude DSA Teacher persona.
+  - Strict pedagogical rules enforcing the Polite & Encouraging DSA Mentor persona with prompt-injection boundary protections.
 - **Groq API Integration**: Queries high-performance open-weights LLMs (`qwen/qwen3.8-27b`, `openai/gpt-oss-120b`, `openai/gpt-oss-20b`) using the `AI_CHAT_BOT` environment variable.
 - **Context Window Protection**: Automatically bounds problem descriptions and code snippets to 5,000 characters to prevent token overflows.
 - **Protected Route**: Secured with `userAuth` middleware to ensure only authenticated users can use API quota.
@@ -719,7 +719,7 @@ TRUST_PROXY=1
   ```
 
 - POST /chat
-  Communicates with the Rude DSA Teacher AI chatbot. Enforces user authentication and injects active problem context (title, description) and student's Monaco editor code dynamically into the system prompt. Propagates upstream `429`/`503` statuses cleanly.
+  Communicates with the Polite & Encouraging DSA Mentor AI chatbot. Enforces user authentication, validates/sanitizes input payloads, and injects active problem context (title, description) and student's Monaco editor code dynamically into the system prompt. Propagates upstream `429`/`503`/`504` statuses cleanly.
   Protected by: `userAuth` + `chatRateLimiter` (5 requests per minute per user).
   Body:
   ```json

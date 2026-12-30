@@ -33,8 +33,21 @@ const validateLoginData = (data) => {
   }
 };
 
+const validateOtpData = (data) => {
+  const { emailId, otp } = data;
+
+  if (!emailId || !validator.isEmail(emailId)) {
+    throw new Error("Please enter a valid email address");
+  }
+
+  if (typeof otp !== "string" || !/^\d{6}$/.test(otp.trim())) {
+    throw new Error("Please enter a valid 6-digit verification code");
+  }
+};
+
 module.exports = {
   isValidObjectId,
   validateSignUpData,
   validateLoginData,
+  validateOtpData,
 };

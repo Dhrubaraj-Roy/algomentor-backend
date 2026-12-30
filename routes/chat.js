@@ -2,13 +2,15 @@ const express = require("express");
 const chatRouter = express.Router();
 const userAuth = require("../middleware/userAuth");
 const { chatRateLimiter } = require("../middleware/rateLimiter");
-const { handleChat } = require("../controllers/chat.controller");
+const {
+  handleChat,
+  getChatHistory,
+  clearChatHistory,
+} = require("../controllers/chat.controller");
 
-// Route: POST /chat (also supports POST /chat/)
-// Protected route: user must be authenticated, then rate-limited per user ID (5 req/min)
+// Canonical AI Tutor endpoints mounted under /chat
 chatRouter.post("/", userAuth, chatRateLimiter, handleChat);
-chatRouter.post("/chat", userAuth, chatRateLimiter, handleChat);
+chatRouter.get("/history", userAuth, getChatHistory);
+chatRouter.delete("/history", userAuth, clearChatHistory);
 
 module.exports = chatRouter;
-
-

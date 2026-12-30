@@ -2,6 +2,8 @@ const express = require("express");
 const authRouter = express.Router();
 const {
   register,
+  verifyOtp,
+  resendOtp,
   login,
   logout,
   adminRegister,
@@ -12,6 +14,7 @@ const userAuth = require("../middleware/userAuth");
 const adminAuth = require("../middleware/adminAuth");
 const {
   authRateLimiter,
+  otpVerifyRateLimiter,
   loginIpRateLimiter,
   loginAccountRateLimiter,
 } = require("../middleware/rateLimiter");
@@ -19,8 +22,14 @@ const {
 // Check Auth (gracefully returns auth status: true/false without throwing 401)
 authRouter.get("/check", checkAuth);
 
-// Register (role is always user - rate-limited to 20 per 15 mins per IP)
+// Register Step 1: validate details, stage pending account in Redis, and send 6-digit email OTP
 authRouter.post("/register", authRateLimiter, register);
+
+// Register Step 2: verify 6-digit OTP, persist user, and issue HTTP-only session cookie
+authRouter.post("/verify-otp", otpVerifyRateLimiter, verifyOtp);
+
+// Resend signup OTP (enforces 60s per-email cooldown inside controller + IP rate limit)
+authRouter.post("/resend-otp", authRateLimiter, resendOtp);
 
 // Login (layered IP + per-account failed-attempt rate limiters)
 authRouter.post("/login", loginIpRateLimiter, loginAccountRateLimiter, login);

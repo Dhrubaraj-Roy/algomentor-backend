@@ -1,15 +1,44 @@
+const crypto = require("crypto");
 const bcrypt = require("bcrypt");
 const jwt = require("jsonwebtoken");
+const validator = require("validator");
 const User = require("../models/user");
 const Submission = require("../models/submission.model");
 const redisClient = require("../config/redis");
+const { sendOtpEmail } = require("../utils/email.service");
 const {
   validateSignUpData,
   validateLoginData,
+  validateOtpData,
   isValidObjectId,
 } = require("../utils/validator");
 
 const isProduction = process.env.NODE_ENV === "production";
+const OTP_TTL_SECONDS = 10 * 60;
+const OTP_COOLDOWN_SECONDS = 60;
+const MAX_OTP_ATTEMPTS = 5;
+
+const normalizeEmail = (rawEmail) =>
+  typeof rawEmail === "string" ? rawEmail.trim().toLowerCase() : "";
+
+const getOtpKey = (emailId) => `signup_otp:${emailId}`;
+const getOtpCooldownKey = (emailId) => `signup_otp_cooldown:${emailId}`;
+
+const generateOtpCode = () => crypto.randomInt(100000, 1000000).toString();
+
+const hashOtp = (emailId, otp) =>
+  crypto
+    .createHmac("sha256", process.env.JWT_SECRET || "algomentor-otp-secret")
+    .update(`${emailId}:${otp}`)
+    .digest("hex");
+
+const verifyOtpHash = (emailId, otp, storedHash) => {
+  if (typeof storedHash !== "string") return false;
+  const expected = Buffer.from(hashOtp(emailId, otp), "hex");
+  const actual = Buffer.from(storedHash, "hex");
+  if (expected.length !== actual.length) return false;
+  return crypto.timingSafeEqual(expected, actual);
+};
 
 // Production Cross-Origin Cookie Options:
 // - httpOnly: true prevents malicious scripts from accessing the session token (XSS defense)
@@ -22,14 +51,44 @@ const getCookieOptions = (extra = {}) => ({
   ...extra,
 });
 
-// Register / Signup Controller
+const formatUserResponse = (user) => ({
+  id: user._id,
+  firstName: user.firstName,
+  lastName: user.lastName,
+  emailId: user.emailId,
+  role: user.role,
+});
+
+const issueAuthCookie = (res, user) => {
+  const token = jwt.sign(
+    { _id: user._id, emailId: user.emailId, role: user.role },
+    process.env.JWT_SECRET,
+    { expiresIn: "1h" }
+  );
+
+  res.cookie(
+    "token",
+    token,
+    getCookieOptions({
+      maxAge: 60 * 60 * 1000, // 1 hour
+    })
+  );
+};
+
+// Register / Signup Controller (Step 1: validate input, stage pending user in Redis, send OTP)
 const register = async (req, res) => {
   try {
     const { firstName, lastName, password } = req.body;
-    const emailId = req.body.emailId || req.body.email;
+    const emailId = normalizeEmail(req.body.emailId || req.body.email);
 
     // 1. Validate request data
     validateSignUpData({ firstName, lastName, emailId, password });
+
+    if (!redisClient.isReady) {
+      return res.status(503).json({
+        message: "Verification service is temporarily unavailable. Please try again shortly.",
+      });
+    }
 
     // 2. Check if user already exists
     const existingUser = await User.findOne({ emailId });
@@ -37,43 +96,201 @@ const register = async (req, res) => {
       return res.status(400).json({ message: "User with this email already exists" });
     }
 
-    // 3. Hash the password
-    const passwordHash = await bcrypt.hash(password, 10);
+    // 3. Enforce per-email send cooldown
+    const cooldownKey = getOtpCooldownKey(emailId);
+    const hasCooldown = await redisClient.get(cooldownKey);
+    if (hasCooldown) {
+      const ttl = await redisClient.ttl(cooldownKey);
+      const waitSeconds = ttl > 0 ? ttl : OTP_COOLDOWN_SECONDS;
+      return res.status(429).json({
+        message: `Please wait ${waitSeconds}s before requesting another verification code.`,
+        retryAfter: waitSeconds,
+      });
+    }
 
-    // 4. Create and save new user (role is always strictly enforced as "user")
-    const newUser = new User({
-      firstName,
-      lastName,
+    // 4. Hash password & OTP, stage pending registration in Redis
+    const passwordHash = await bcrypt.hash(password, 10);
+    const otp = generateOtpCode();
+    const otpKey = getOtpKey(emailId);
+
+    const pendingPayload = {
+      firstName: firstName.trim(),
+      lastName: typeof lastName === "string" ? lastName.trim() : undefined,
       emailId,
-      password: passwordHash,
+      passwordHash,
+      otpHash: hashOtp(emailId, otp),
+      attempts: 0,
+    };
+
+    await redisClient.set(otpKey, JSON.stringify(pendingPayload), { EX: OTP_TTL_SECONDS });
+    await redisClient.set(cooldownKey, "1", { EX: OTP_COOLDOWN_SECONDS });
+
+    // 5. Send verification code via email
+    try {
+      await sendOtpEmail({ to: emailId, firstName: pendingPayload.firstName, otp });
+    } catch (emailErr) {
+      await Promise.allSettled([redisClient.del(otpKey), redisClient.del(cooldownKey)]);
+      console.error("Failed to send signup OTP email:", emailErr.message);
+      return res.status(502).json({
+        message: "Failed to send verification email. Please try again shortly.",
+      });
+    }
+
+    return res.status(200).json({
+      message: `Verification code sent to ${emailId}`,
+      emailId,
+      requiresVerification: true,
+    });
+  } catch (err) {
+    return res.status(400).json({ message: err.message });
+  }
+};
+
+// Verify Signup OTP Controller (Step 2: verify OTP, create user, issue auth cookie)
+const verifyOtp = async (req, res) => {
+  try {
+    const emailId = normalizeEmail(req.body.emailId || req.body.email);
+    const otp = typeof req.body.otp === "string" ? req.body.otp.trim() : "";
+
+    validateOtpData({ emailId, otp });
+
+    if (!redisClient.isReady) {
+      return res.status(503).json({
+        message: "Verification service is temporarily unavailable. Please try again shortly.",
+      });
+    }
+
+    const otpKey = getOtpKey(emailId);
+    const cooldownKey = getOtpCooldownKey(emailId);
+    const rawPending = await redisClient.get(otpKey);
+
+    if (!rawPending) {
+      return res.status(400).json({
+        message: "Verification code expired or not found. Please sign up again.",
+      });
+    }
+
+    const pending = JSON.parse(rawPending);
+
+    if (!verifyOtpHash(emailId, otp, pending.otpHash)) {
+      const nextAttempts = (pending.attempts || 0) + 1;
+      if (nextAttempts >= MAX_OTP_ATTEMPTS) {
+        await Promise.allSettled([redisClient.del(otpKey), redisClient.del(cooldownKey)]);
+        return res.status(429).json({
+          message: "Too many invalid verification attempts. Please register again.",
+        });
+      }
+
+      const remainingTtl = await redisClient.ttl(otpKey);
+      await redisClient.set(
+        otpKey,
+        JSON.stringify({ ...pending, attempts: nextAttempts }),
+        { EX: remainingTtl > 0 ? remainingTtl : OTP_TTL_SECONDS }
+      );
+
+      const remainingAttempts = MAX_OTP_ATTEMPTS - nextAttempts;
+      return res.status(400).json({
+        message: `Invalid verification code. ${remainingAttempts} attempt${remainingAttempts === 1 ? "" : "s"} remaining.`,
+      });
+    }
+
+    // Re-check uniqueness before creating account
+    const existingUser = await User.findOne({ emailId });
+    if (existingUser) {
+      await Promise.allSettled([redisClient.del(otpKey), redisClient.del(cooldownKey)]);
+      return res.status(400).json({ message: "User with this email already exists" });
+    }
+
+    const newUser = new User({
+      firstName: pending.firstName,
+      ...(pending.lastName ? { lastName: pending.lastName } : {}),
+      emailId: pending.emailId,
+      password: pending.passwordHash,
       role: "user",
     });
 
     await newUser.save();
+    await Promise.allSettled([redisClient.del(otpKey), redisClient.del(cooldownKey)]);
 
-    // 5. Create JWT token and set HTTP-only cookie so the user is logged in automatically
-    const token = jwt.sign(
-      { _id: newUser._id, emailId: newUser.emailId, role: newUser.role },
-      process.env.JWT_SECRET,
-      { expiresIn: "1h" }
-    );
+    issueAuthCookie(res, newUser);
 
-    res.cookie("token", token, getCookieOptions({
-      maxAge: 60 * 60 * 1000, // 1 hour
-    }));
-
-    res.status(201).json({
-      message: "User registered successfully",
-      user: {
-        id: newUser._id,
-        firstName: newUser.firstName,
-        lastName: newUser.lastName,
-        emailId: newUser.emailId,
-        role: newUser.role,
-      },
+    return res.status(201).json({
+      message: "Email verified and user registered successfully",
+      user: formatUserResponse(newUser),
     });
   } catch (err) {
-    res.status(400).json({ message: err.message });
+    if (err.code === 11000) {
+      return res.status(400).json({ message: "User with this email already exists" });
+    }
+    return res.status(400).json({ message: err.message });
+  }
+};
+
+// Resend Signup OTP Controller
+const resendOtp = async (req, res) => {
+  try {
+    const emailId = normalizeEmail(req.body.emailId || req.body.email);
+
+    if (!emailId || !validator.isEmail(emailId)) {
+      return res.status(400).json({ message: "Please enter a valid email address" });
+    }
+
+    if (!redisClient.isReady) {
+      return res.status(503).json({
+        message: "Verification service is temporarily unavailable. Please try again shortly.",
+      });
+    }
+
+    const otpKey = getOtpKey(emailId);
+    const cooldownKey = getOtpCooldownKey(emailId);
+
+    const rawPending = await redisClient.get(otpKey);
+    if (!rawPending) {
+      return res.status(400).json({
+        message: "Registration session expired. Please sign up again.",
+      });
+    }
+
+    const hasCooldown = await redisClient.get(cooldownKey);
+    if (hasCooldown) {
+      const ttl = await redisClient.ttl(cooldownKey);
+      const waitSeconds = ttl > 0 ? ttl : OTP_COOLDOWN_SECONDS;
+      return res.status(429).json({
+        message: `Please wait ${waitSeconds}s before requesting a new code.`,
+        retryAfter: waitSeconds,
+      });
+    }
+
+    const pending = JSON.parse(rawPending);
+    const otp = generateOtpCode();
+
+    await redisClient.set(
+      otpKey,
+      JSON.stringify({
+        ...pending,
+        otpHash: hashOtp(emailId, otp),
+        attempts: 0,
+      }),
+      { EX: OTP_TTL_SECONDS }
+    );
+    await redisClient.set(cooldownKey, "1", { EX: OTP_COOLDOWN_SECONDS });
+
+    try {
+      await sendOtpEmail({ to: emailId, firstName: pending.firstName, otp });
+    } catch (emailErr) {
+      await redisClient.del(cooldownKey).catch(() => {});
+      console.error("Failed to resend signup OTP email:", emailErr.message);
+      return res.status(502).json({
+        message: "Failed to resend verification email. Please try again shortly.",
+      });
+    }
+
+    return res.status(200).json({
+      message: `A new verification code has been sent to ${emailId}`,
+      emailId,
+    });
+  } catch (err) {
+    return res.status(400).json({ message: err.message });
   }
 };
 
@@ -81,7 +298,7 @@ const register = async (req, res) => {
 const login = async (req, res) => {
   try {
     const { password } = req.body;
-    const emailId = req.body.emailId;
+    const emailId = normalizeEmail(req.body.emailId || req.body.email);
 
     // 1. Validate login input
     validateLoginData({ emailId, password });
@@ -96,30 +313,14 @@ const login = async (req, res) => {
     const isPasswordValid = await bcrypt.compare(password, user.password);
     if (!isPasswordValid) {
       return res.status(400).json({ message: "Invalid credentials" });
-    } 
+    }
 
-    // 4. Create JWT token
-    const token = jwt.sign(
-      { _id: user._id, emailId: user.emailId, role: user.role },
-      process.env.JWT_SECRET,
-      { expiresIn: "1h" }
-    );
-
-    // 5. Store token in HTTP-only cookie (expires in 1 hour)
-    res.cookie("token", token, getCookieOptions({
-      maxAge: 60 * 60 * 1000, // 1 hour
-    }));
-    
+    // 4. Create JWT token & store in HTTP-only cookie (expires in 1 hour)
+    issueAuthCookie(res, user);
 
     res.status(200).json({
       message: "Login successful",
-      user: {
-        id: user._id,
-        firstName: user.firstName,
-        lastName: user.lastName,
-        emailId: user.emailId,
-        role: user.role,
-      },
+      user: formatUserResponse(user),
     });
   } catch (err) {
     res.status(400).json({ message: err.message });
@@ -304,6 +505,8 @@ const checkAuth = async (req, res) => {
 
 module.exports = {
   register,
+  verifyOtp,
+  resendOtp,
   login,
   logout,
   adminRegister,

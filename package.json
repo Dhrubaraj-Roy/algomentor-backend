@@ -6,7 +6,9 @@
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
-    "make-admin": "node scripts/makeAdmin.js"
+    "make-admin": "node scripts/makeAdmin.js",
+    "test": "node --test tests/*.test.js",
+    "eval:ai": "node tests/ai.live.eval.js"
   },
   "repository": {
     "type": "git",
@@ -33,6 +35,7 @@
     "helmet": "^8.3.0",
     "ioredis": "^6.1.0",
     "jsonwebtoken": "^9.0.3",
+    "juice": "^12.2.7",
     "mongoose": "^9.11.4",
     "redis": "^6.3.1",
     "validator": "^13.15.35"
