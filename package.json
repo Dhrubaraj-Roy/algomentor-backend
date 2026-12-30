@@ -6,7 +6,9 @@
   "scripts": {
     "start": "node index.js",
     "dev": "nodemon index.js",
-    "make-admin": "node scripts/makeAdmin.js"
+    "make-admin": "node scripts/makeAdmin.js",
+    "test": "node --test tests/*.test.js",
+    "eval:ai": "node tests/ai.live.eval.js"
   },
   "repository": {
     "type": "git",

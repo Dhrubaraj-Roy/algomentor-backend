@@ -1,5 +1,6 @@
 const { rateLimit, ipKeyGenerator } = require("express-rate-limit");
 const redisClient = require("../config/redis");
+const BoundedTtlMap = require("../utils/boundedTtlMap");
 
 const INCREMENT_LUA_SCRIPT = `
 local current = redis.call("INCR", KEYS[1])
@@ -27,18 +28,79 @@ return redis.call("DECR", KEYS[1])
 `;
 
 /**
- * Shared Redis-backed store implementing the express-rate-limit v8 Store interface.
- * Ensures rate-limit counters are shared across horizontally scaled Node.js instances.
+ * Bounded in-memory fixed-window rate-limit store used as a fail-closed fallback
+ * for expensive endpoints (e.g. AI chat) whenever Redis is unavailable.
  */
-class RedisRateLimitStore {
-  constructor(prefix) {
+class InMemoryRateLimitStore {
+  constructor(prefix, maxEntries = 10000) {
     this.prefix = prefix;
-    this.localKeys = false;
     this.windowMs = 60 * 1000;
+    this.buckets = new BoundedTtlMap(maxEntries);
   }
 
   init(options) {
     this.windowMs = options.windowMs;
+  }
+
+  #getKey(key) {
+    return `${this.prefix}${key}`;
+  }
+
+  async get(key) {
+    const entry = this.buckets.get(this.#getKey(key));
+    if (!entry) return undefined;
+    return {
+      totalHits: entry.hits,
+      resetTime: new Date(entry.expiresAt),
+    };
+  }
+
+  async increment(key) {
+    const entry = this.buckets.getOrCreate(
+      this.#getKey(key),
+      this.windowMs,
+      () => ({ hits: 0 })
+    );
+    entry.hits += 1;
+    return {
+      totalHits: entry.hits,
+      resetTime: new Date(entry.expiresAt),
+    };
+  }
+
+  async decrement(key) {
+    const mapKey = this.#getKey(key);
+    const entry = this.buckets.get(mapKey);
+    if (!entry) return;
+    if (entry.hits <= 1) {
+      this.buckets.delete(mapKey);
+    } else {
+      entry.hits -= 1;
+    }
+  }
+
+  async resetKey(key) {
+    this.buckets.delete(this.#getKey(key));
+  }
+}
+
+/**
+ * Shared Redis-backed store implementing the express-rate-limit v8 Store interface.
+ * Supports an optional in-memory fallback store when fail-closed enforcement is required.
+ */
+class RedisRateLimitStore {
+  constructor(prefix, { fallbackStore = null } = {}) {
+    this.prefix = prefix;
+    this.localKeys = false;
+    this.windowMs = 60 * 1000;
+    this.fallbackStore = fallbackStore;
+  }
+
+  init(options) {
+    this.windowMs = options.windowMs;
+    if (this.fallbackStore) {
+      this.fallbackStore.init(options);
+    }
   }
 
   #getKey(key) {
@@ -52,48 +114,80 @@ class RedisRateLimitStore {
   }
 
   async get(key) {
-    this.#ensureReady();
-    const redisKey = this.#getKey(key);
-    const [hits, ttlMs] = await Promise.all([
-      redisClient.get(redisKey),
-      redisClient.pTTL(redisKey),
-    ]);
-
-    if (hits === null) {
-      return undefined;
+    if (!redisClient.isReady && this.fallbackStore) {
+      return this.fallbackStore.get(key);
     }
+    try {
+      this.#ensureReady();
+      const redisKey = this.#getKey(key);
+      const [hits, ttlMs] = await Promise.all([
+        redisClient.get(redisKey),
+        redisClient.pTTL(redisKey),
+      ]);
 
-    const totalHits = Number(hits);
-    const resetTime = ttlMs > 0 ? new Date(Date.now() + ttlMs) : undefined;
-    return { totalHits, resetTime };
+      if (hits === null) {
+        return undefined;
+      }
+
+      const totalHits = Number(hits);
+      const resetTime = ttlMs > 0 ? new Date(Date.now() + ttlMs) : undefined;
+      return { totalHits, resetTime };
+    } catch (err) {
+      if (this.fallbackStore) {
+        return this.fallbackStore.get(key);
+      }
+      throw err;
+    }
   }
 
   async increment(key) {
-    this.#ensureReady();
-    const redisKey = this.#getKey(key);
-    const [totalHits, ttlMs] = await redisClient.eval(INCREMENT_LUA_SCRIPT, {
-      keys: [redisKey],
-      arguments: [String(this.windowMs)],
-    });
+    if (!redisClient.isReady && this.fallbackStore) {
+      return this.fallbackStore.increment(key);
+    }
+    try {
+      this.#ensureReady();
+      const redisKey = this.#getKey(key);
+      const [totalHits, ttlMs] = await redisClient.eval(INCREMENT_LUA_SCRIPT, {
+        keys: [redisKey],
+        arguments: [String(this.windowMs)],
+      });
 
-    const parsedTtl = Number(ttlMs);
-    return {
-      totalHits: Number(totalHits),
-      resetTime: new Date(
-        Date.now() + (parsedTtl > 0 ? parsedTtl : this.windowMs)
-      ),
-    };
+      const parsedTtl = Number(ttlMs);
+      return {
+        totalHits: Number(totalHits),
+        resetTime: new Date(
+          Date.now() + (parsedTtl > 0 ? parsedTtl : this.windowMs)
+        ),
+      };
+    } catch (err) {
+      if (this.fallbackStore) {
+        return this.fallbackStore.increment(key);
+      }
+      throw err;
+    }
   }
 
   async decrement(key) {
-    if (!redisClient.isReady) return;
-    await redisClient.eval(DECREMENT_LUA_SCRIPT, {
-      keys: [this.#getKey(key)],
-      arguments: [],
-    });
+    if (!redisClient.isReady) {
+      if (this.fallbackStore) return this.fallbackStore.decrement(key);
+      return;
+    }
+    try {
+      await redisClient.eval(DECREMENT_LUA_SCRIPT, {
+        keys: [this.#getKey(key)],
+        arguments: [],
+      });
+    } catch (_) {
+      if (this.fallbackStore) {
+        await this.fallbackStore.decrement(key);
+      }
+    }
   }
 
   async resetKey(key) {
+    if (this.fallbackStore) {
+      await this.fallbackStore.resetKey(key);
+    }
     if (!redisClient.isReady) return;
     await redisClient.del(this.#getKey(key));
   }
@@ -101,7 +195,7 @@ class RedisRateLimitStore {
 
 /**
  * Factory for creating rate limiters backed by a dedicated Redis prefix
- * with consistent 429 JSON responses and fail-open behavior on Redis outages.
+ * with consistent 429 JSON responses.
  */
 function createRateLimiter({
   prefix,
@@ -110,17 +204,22 @@ function createRateLimiter({
   message,
   keyGenerator,
   skipSuccessfulRequests = false,
+  passOnStoreError = true,
+  useInMemoryFallback = false,
 }) {
   const defaultRetrySeconds = Math.ceil(windowMs / 1000);
+  const fallbackStore = useInMemoryFallback
+    ? new InMemoryRateLimitStore(prefix)
+    : null;
 
   return rateLimit({
     windowMs,
     max,
-    standardHeaders: true, // Returns standard `RateLimit-*` headers
-    legacyHeaders: false, // Disables legacy `X-RateLimit-*` headers
-    passOnStoreError: true, // Fail open if Redis is temporarily unavailable
+    standardHeaders: true,
+    legacyHeaders: false,
+    passOnStoreError,
     skipSuccessfulRequests,
-    store: new RedisRateLimitStore(prefix),
+    store: new RedisRateLimitStore(prefix, { fallbackStore }),
     ...(keyGenerator ? { keyGenerator } : {}),
     handler: (req, res) => {
       const resetMs = req.rateLimit?.resetTime?.getTime();
@@ -129,6 +228,7 @@ function createRateLimiter({
           ? Math.ceil((resetMs - Date.now()) / 1000)
           : defaultRetrySeconds;
 
+      res.setHeader("Retry-After", String(retryAfter));
       return res.status(429).json({
         status: 429,
         message,
@@ -150,24 +250,19 @@ const accountEmailKeyGenerator = (req) => {
 };
 
 /**
- * AI Chat Rate Limiter
- * Limits requests to 5 per minute per authenticated user (fallback to IP).
- * Prevents credit exhaustion, token spam, and bot abuse on expensive Groq AI models.
+ * AI Chat Rate Limiter (Fail-Closed with In-Memory Fallback)
  */
 const chatRateLimiter = createRateLimiter({
   prefix: "rl:chat:",
   windowMs: 60 * 1000,
   max: 5,
   keyGenerator: userKeyGenerator,
+  passOnStoreError: false,
+  useInMemoryFallback: true,
   message:
     "You have exceeded the AI chat rate limit (5 requests per minute). Please take a breath and try again shortly.",
 });
 
-/**
- * Registration Rate Limiter
- * Limits registration attempts to 20 per 15 minutes per IP to accommodate
- * legitimate onboarding spikes on shared networks while blocking mass signups.
- */
 const authRateLimiter = createRateLimiter({
   prefix: "rl:auth:",
   windowMs: 15 * 60 * 1000,
@@ -176,12 +271,6 @@ const authRateLimiter = createRateLimiter({
     "Too many registration attempts from this IP address. Please try again after 15 minutes.",
 });
 
-/**
- * Login IP Rate Limiter (Layer 1)
- * Limits failed login attempts to 25 per 15 minutes per IP.
- * Successful logins are skipped so legitimate users sharing a NAT/Wi-Fi IP
- * do not lock each other out under high traffic.
- */
 const loginIpRateLimiter = createRateLimiter({
   prefix: "rl:login-ip:",
   windowMs: 15 * 60 * 1000,
@@ -191,11 +280,6 @@ const loginIpRateLimiter = createRateLimiter({
     "Too many failed login attempts from this IP address. Please try again after 15 minutes.",
 });
 
-/**
- * Login Account Rate Limiter (Layer 2)
- * Limits failed login attempts to 5 per 15 minutes per email address (across all IPs).
- * Defends individual accounts against distributed / rotating-IP brute-force attacks.
- */
 const loginAccountRateLimiter = createRateLimiter({
   prefix: "rl:login-acct:",
   windowMs: 15 * 60 * 1000,
@@ -206,11 +290,6 @@ const loginAccountRateLimiter = createRateLimiter({
     "Too many failed login attempts for this account. Please try again after 15 minutes.",
 });
 
-/**
- * Code Submission Rate Limiter
- * Limits code runs/submissions to 15 per minute per authenticated user.
- * Protects Judge0 queue and BullMQ workers from infinite loop flood attacks.
- */
 const submissionRateLimiter = createRateLimiter({
   prefix: "rl:submission:",
   windowMs: 60 * 1000,
@@ -220,10 +299,6 @@ const submissionRateLimiter = createRateLimiter({
     "Too many code submissions in a short period. Please wait a moment before submitting again.",
 });
 
-/**
- * OTP Verification Rate Limiter
- * Limits verification attempts to 15 per 15 minutes per email (fallback IP) to block brute-forcing.
- */
 const otpVerifyRateLimiter = createRateLimiter({
   prefix: "rl:otp-verify:",
   windowMs: 15 * 60 * 1000,
@@ -242,4 +317,6 @@ module.exports = {
   submissionRateLimiter,
   otpVerifyRateLimiter,
   RedisRateLimitStore,
+  InMemoryRateLimitStore,
+  createRateLimiter,
 };
